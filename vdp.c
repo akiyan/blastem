@@ -4,6 +4,7 @@
  BlastEm is free software distributed under the terms of the GNU General Public License version 3 or greater. See COPYING for full license text.
 */
 #include "vdp.h"
+#include "vdp_trace.h"
 #include "blastem.h"
 #include <stdlib.h>
 #include <string.h>
@@ -441,6 +442,7 @@ static void write_cram(vdp_context * context, uint16_t address, uint16_t value)
 		value = (value << 1 & 0xE) | (value << 2 & 0xE0) | (value & 0xE00);
 	}
 	write_cram_internal(context, addr, value);
+	vdp_trace_write(context, VDP_TRACE_CRAM, addr * 2, value);
 
 	if (context->output && context->hslot >= BG_START_SLOT && (
 		context->vcounter < context->inactive_start + context->border_bot
@@ -930,6 +932,14 @@ static uint8_t is_active(vdp_context *context)
 	return context->state != INACTIVE && (context->regs[REG_MODE_2] & BIT_DISP_EN) != 0;
 }
 
+uint8_t vdp_dma_trace_phase(vdp_context *context)
+{
+	if (!(context->regs[REG_MODE_2] & BIT_DISP_EN)) {
+		return VDP_DMA_DISABLED;
+	}
+	return is_active(context) ? VDP_DMA_ACTIVE : VDP_DMA_BLANK;
+}
+
 static void scan_sprite_table(uint32_t line, vdp_context * context)
 {
 	if (context->sprite_index && 
@@ -1177,10 +1187,23 @@ static void external_slot(vdp_context * context)
 		cur->cycle = context->cycles;
 		cur->address = context->address;
 		cur->partial = 1;
+		if (vdp_dma_trace_enabled) {
+			if (context->dma_trace_id) {
+				cur->dma_trace = vdp_dma_trace_queue(context);
+				if (cur->dma_trace.last) {
+					vdp_dma_trace_bus_end(context, &cur->dma_trace, cur->cd, cur->address);
+				}
+			} else {
+				cur->dma_trace = (vdp_dma_entry){.pc = VDP_DMA_UNKNOWN};
+			}
+		}
 		vdp_advance_dma(context);
 	}
 	fifo_entry * start = context->fifo + context->fifo_read;
 	if (context->fifo_read >= 0 && start->cycle <= context->cycles) {
+		uint16_t written_value = start->value;
+		uint8_t written_bytes = 0;
+		uint32_t written_address = start->address;
 		switch (start->cd & 0xF)
 		{
 		case VRAM_WRITE:
@@ -1188,6 +1211,8 @@ static void external_slot(vdp_context * context)
 				event_vram_word(context->cycles, start->address, start->value);
 				vdp_check_update_sat(context, start->address, start->value);
 				write_vram_word(context, start->address, start->value);
+				written_value = (uint8_t)start->value;
+				written_bytes = 1;
 			} else {
 				uint8_t byte = start->partial == 1 ? start->value >> 8 : start->value;
 				uint32_t address = start->address ^ 1;
@@ -1195,10 +1220,21 @@ static void external_slot(vdp_context * context)
 				vdp_check_update_sat_byte(context, address, byte);
 				write_vram_byte(context, address, byte);
 				if (!start->partial) {
+					if (vdp_dma_trace_enabled) {
+						start->dma_trace.first_cycle = vdp_dma_trace_cycle(context);
+						start->dma_trace.first_phase = vdp_dma_trace_phase(context);
+					}
 					start->address = address;
 					start->partial = 1;
 					//skip auto-increment and removal of entry from fifo
 					return;
+				}
+				if (vdp_dma_trace_enabled && start->dma_trace.first_phase) {
+					written_address ^= 1;
+					written_bytes = 2;
+				} else {
+					written_value = byte;
+					written_bytes = 1;
 				}
 			}
 			break;
@@ -1225,6 +1261,8 @@ static void external_slot(vdp_context * context)
 			uint8_t buffer[3] = {start->address & 127, val >> 8, val};
 			event_log(EVENT_VDP_INTRAM, context->cycles, sizeof(buffer), buffer);
 			write_cram(context, start->address, val);
+			written_value = val;
+			written_bytes = 2;
 			break;
 		}
 		case VSRAM_WRITE:
@@ -1243,6 +1281,9 @@ static void external_slot(vdp_context * context)
 				}
 				uint8_t buffer[3] = {((start->address/2) & 63) + 128, context->vsram[(start->address/2) & 63] >> 8, context->vsram[(start->address/2) & 63]};
 				event_log(EVENT_VDP_INTRAM, context->cycles, sizeof(buffer), buffer);
+				vdp_trace_write(context, VDP_TRACE_VSRAM, ((start->address/2) & 63) * 2, context->vsram[(start->address/2) & 63]);
+				written_value = context->vsram[(start->address/2) & 63];
+				written_bytes = 2;
 			}
 
 			break;
@@ -1251,6 +1292,9 @@ static void external_slot(vdp_context * context)
 				start->partial = 1;
 				return;
 			}
+		}
+		if (vdp_dma_trace_enabled) {
+			vdp_dma_trace_commit(context, &start->dma_trace, start->cd, written_address, written_value, written_bytes);
 		}
 		context->fifo_read = (context->fifo_read+1) & (FIFO_SIZE-1);
 		if (context->fifo_read == context->fifo_write) {
@@ -1265,6 +1309,13 @@ static void external_slot(vdp_context * context)
 	} else if ((context->flags & FLAG_DMA_RUN) && (context->regs[REG_DMASRC_H] & DMA_TYPE_MASK) == DMA_COPY) {
 		if (context->flags & FLAG_READ_FETCHED) {
 			write_vram_byte(context, context->address ^ 1, context->prefetch);
+			if (vdp_dma_trace_enabled && context->dma_trace_id) {
+				vdp_dma_entry entry = vdp_dma_trace_queue(context);
+				if (entry.last) {
+					vdp_dma_trace_bus_end(context, &entry, context->cd, context->address);
+				}
+				vdp_dma_trace_commit(context, &entry, context->cd, context->address, (uint8_t)context->prefetch, 1);
+			}
 
 			//Update DMA state
 			vdp_advance_dma(context);
@@ -1343,7 +1394,24 @@ static void run_dma_src(vdp_context * context, int32_t slot)
 			cur = context->fifo + context->fifo_write;
 			cur->cycle = context->cycles + ((context->regs[REG_MODE_4] & BIT_H40) ? 16 : 20)*FIFO_LATENCY;
 			cur->address = context->address;
-			cur->value = read_dma_value((context->regs[REG_DMASRC_H] << 16) | (context->regs[REG_DMASRC_M] << 8) | context->regs[REG_DMASRC_L]);
+			uint32_t source = (context->regs[REG_DMASRC_H] << 16)
+				| (context->regs[REG_DMASRC_M] << 8) | context->regs[REG_DMASRC_L];
+			if (vdp_dma_trace_enabled && context->dma_trace_id) {
+				uint32_t effective_source;
+				cur->value = read_dma_value_with_source(source, &effective_source);
+				if (context->dma_trace_units < 2) {
+					vdp_dma_trace_read(context, source << 1, effective_source, cur->value);
+				}
+				cur->dma_trace = vdp_dma_trace_queue(context);
+				if (cur->dma_trace.last) {
+					vdp_dma_trace_bus_end(context, &cur->dma_trace, context->cd, context->address);
+				}
+			} else {
+				cur->value = read_dma_value(source);
+				if (vdp_dma_trace_enabled) {
+					cur->dma_trace = (vdp_dma_entry){.pc = VDP_DMA_UNKNOWN};
+				}
+			}
 			cur->cd = context->cd;
 			cur->partial = 0;
 			if (context->fifo_read < 0) {
@@ -5864,6 +5932,7 @@ void vdp_reg_write(vdp_context *context, uint16_t reg, uint16_t value)
 		uint8_t buffer[2] = {reg, value};
 		event_log(EVENT_VDP_REG, context->cycles, sizeof(buffer), buffer);
 		context->regs[reg] = value;
+		vdp_trace_write(context, VDP_TRACE_REG, reg, context->regs[reg]);
 		if (reg == REG_MODE_1 || reg == REG_MODE_2 || reg == REG_MODE_4) {
 			update_video_params(context);
 		}
@@ -5924,7 +5993,7 @@ void vdp_reg_write(vdp_context *context, uint16_t reg, uint16_t value)
 	}
 }
 
-int vdp_control_port_write(vdp_context * context, uint16_t value, uint32_t cpu_cycle)
+int vdp_control_port_write(vdp_context * context, uint16_t value, uint32_t cpu_cycle, uint8_t origin, uint32_t pc)
 {
 	//printf("control port write: %X at %d\n", value, context->cycles);
 	if (context->flags & FLAG_PENDING) {
@@ -5946,6 +6015,9 @@ int vdp_control_port_write(vdp_context * context, uint16_t value, uint32_t cpu_c
 		}
 		//printf("New Address: %X, New CD: %X\n", context->address, context->cd);
 		if (context->cd & 0x20) {
+			if (vdp_dma_trace_enabled && context->type == VDP_GENESIS) {
+				vdp_dma_trace_command(context, origin, pc);
+			}
 			//
 			if((context->regs[REG_DMASRC_H] & DMA_TYPE_MASK) != DMA_FILL) {
 				//DMA copy or 68K -> VDP, transfer starts immediately
@@ -6004,7 +6076,7 @@ void vdp_control_port_write_pbc(vdp_context *context, uint8_t value)
 		uint16_t full_val = value << 8 | context->pending_byte;
 		context->flags2 &= ~FLAG2_BYTE_PENDING;
 		//TODO: Deal with fact that Vbus->VDP DMA doesn't do anything in PBC mode
-		vdp_control_port_write(context, full_val, context->cycles);
+		vdp_control_port_write(context, full_val, context->cycles, VDP_DMA_OTHER, VDP_DMA_UNKNOWN);
 		if (context->cd == VRAM_READ) {
 			context->cd = VRAM_READ8;
 		}
@@ -6014,7 +6086,7 @@ void vdp_control_port_write_pbc(vdp_context *context, uint8_t value)
 	}
 }
 
-void vdp_data_port_write(vdp_context * context, uint16_t value)
+void vdp_data_port_write(vdp_context * context, uint16_t value, uint8_t origin, uint32_t pc)
 {
 	//printf("data port write: %X at %d\n", value, context->cycles);
 	if (context->flags & FLAG_PENDING) {
@@ -6045,6 +6117,9 @@ void vdp_data_port_write(vdp_context * context, uint16_t value)
 		cur->cd = (context->cd & 2) | 1;
 	}
 	cur->partial = 0;
+	if (vdp_dma_trace_enabled) {
+		cur->dma_trace = (vdp_dma_entry){.origin = origin, .pc = pc};
+	}
 	if (context->fifo_read < 0) {
 		context->fifo_read = context->fifo_write;
 	}
@@ -6084,6 +6159,9 @@ void vdp_data_port_write_pbc(vdp_context * context, uint8_t value)
 		}
 	}
 	cur->partial = 3;
+	if (vdp_dma_trace_enabled) {
+		cur->dma_trace = (vdp_dma_entry){.pc = VDP_DMA_UNKNOWN};
+	}
 	if (context->fifo_read < 0) {
 		context->fifo_read = context->fifo_write;
 	}
@@ -6216,6 +6294,7 @@ uint8_t vdp_data_port_read_pbc(vdp_context * context)
 
 void vdp_adjust_cycles(vdp_context * context, uint32_t deduction)
 {
+	context->dma_trace_offset += deduction;
 	context->cycles -= deduction;
 	if (context->pending_vint_start >= deduction) {
 		context->pending_vint_start -= deduction;
@@ -6632,6 +6711,9 @@ void vdp_deserialize(deserialize_buffer *buf, void *vcontext)
 	context->address = load_int32(buf);
 	context->serial_address = load_int32(buf);
 	context->cd = load_int8(buf);
+	context->dma_trace_id = 0;
+	context->dma_trace_units = 0;
+	context->dma_trace_latch_address = VDP_DMA_UNKNOWN;
 	uint8_t fifo_size = load_int8(buf);
 	if (fifo_size > FIFO_SIZE) {
 		fatal_error("Invalid fifo size %d", fifo_size);
@@ -6647,6 +6729,7 @@ void vdp_deserialize(deserialize_buffer *buf, void *vcontext)
 			entry->value = load_int16(buf);
 			entry->cd = load_int8(buf);
 			entry->partial = load_int8(buf);
+			entry->dma_trace = (vdp_dma_entry){.pc = VDP_DMA_UNKNOWN};
 		}
 	} else {
 		context->fifo_read = -1;
