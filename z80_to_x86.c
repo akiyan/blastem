@@ -2928,7 +2928,7 @@ void z80_map_native_address(z80_context * context, uint32_t address, uint8_t * n
 	memmap_chunk const *mem_chunk = find_map_chunk(address, &opts->gen, MMAP_CODE, &meta_off);
 	if (mem_chunk) {
 		if (mem_chunk->flags & MMAP_CODE) {
-			uint32_t masked = (address & mem_chunk->mask);
+			uint32_t masked = (address - mem_chunk->start) & mem_chunk->mask;
 			uint32_t final_off = masked + meta_off;
 			uint32_t ram_flags_off = final_off >> (opts->gen.ram_flags_shift + 3);
 			context->ram_code_flags[ram_flags_off] |= 1 << ((final_off >> opts->gen.ram_flags_shift) & 7);
@@ -2940,7 +2940,7 @@ void z80_map_native_address(z80_context * context, uint32_t address, uint8_t * n
 			opts->gen.ram_inst_sizes[slot][final_off % 1024] = native_size;
 
 			//TODO: Deal with case in which end of instruction is in a different memory chunk
-			masked = (address + size - 1) & mem_chunk->mask;
+			masked = (masked + size - 1) & mem_chunk->mask;
 			final_off = masked + meta_off;
 			ram_flags_off = final_off >> (opts->gen.ram_flags_shift + 3);
 			context->ram_code_flags[ram_flags_off] |= 1 << ((final_off >> opts->gen.ram_flags_shift) & 7);
@@ -3456,9 +3456,17 @@ static void check_nmi(z80_context *context)
 void z80_run(z80_context * context, uint32_t target_cycle)
 {
 	if (context->reset || context->busack) {
+		if (target_cycle > context->current_cycle) {
+			if (context->reset) {
+				context->stat_reset_mclks += target_cycle - context->current_cycle;
+			} else {
+				context->stat_busack_mclks += target_cycle - context->current_cycle;
+			}
+		}
 		context->current_cycle = target_cycle;
 	} else {
 		if (context->current_cycle < target_cycle) {
+			uint32_t run_start = context->current_cycle;
 			//busreq is sampled at the end of an m-cycle
 			//we can approximate that by running for a single m-cycle after a bus request
 			context->sync_cycle = context->busreq ? context->current_cycle + 3*context->options->gen.clock_divider : target_cycle;
@@ -3483,8 +3491,12 @@ void z80_run(z80_context * context, uint32_t target_cycle)
 				context->options->run(context);
 				dprintf("Z80 ran to cycle %d\n", context->current_cycle);
 			}
+			context->stat_run_mclks += context->current_cycle - run_start;
 			if (context->busreq) {
 				context->busack = 1;
+				if (target_cycle > context->current_cycle) {
+					context->stat_busack_mclks += target_cycle - context->current_cycle;
+				}
 				context->current_cycle = target_cycle;
 			}
 		}
@@ -3514,6 +3526,10 @@ void z80_assert_reset(z80_context * context, uint32_t cycle)
 {
 	z80_run(context, cycle);
 	context->reset = 1;
+	//A Z80 in reset drives its control outputs inactive, /BUSACK among them, so a bus granted before the reset
+	//is lost: the 68K's accesses to the Z80's RAM and the YM2612 go nowhere until the reset is released
+	//(the Z80 then grants a pending request again, z80_clear_reset)
+	context->busack = 0;
 }
 
 void z80_clear_reset(z80_context * context, uint32_t cycle)

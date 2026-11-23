@@ -452,6 +452,13 @@ code_ptr gen_mem_fun(cpu_options * opts, memmap_chunk const * memmap, uint32_t n
 					pop_r(code, adr_reg);
 				}
 				mov_rr(code, opts->scratch2, opts->scratch1, opts->address_size);
+				uint32_t code_start = memmap[chunk].start & memmap[chunk].mask;
+				if (code_start) {
+					sub_ir(code, code_start, opts->scratch1, opts->address_size);
+					if (memmap[chunk].mask != opts->address_mask) {
+						and_ir(code, memmap[chunk].mask, opts->scratch1, opts->address_size);
+					}
+				}
 				shr_ir(code, opts->ram_flags_shift, opts->scratch1, opts->address_size);
 				bt_rrdisp(code, opts->scratch1, context_reg, ram_flags_off, opts->address_size);
 				code_ptr not_code = code->cur + 1;
@@ -527,13 +534,7 @@ code_ptr gen_mem_fun(cpu_options * opts, memmap_chunk const * memmap, uint32_t n
 			ub_jcc = NULL;
 		}
 		if (memmap[chunk].flags & MMAP_CODE) {
-			uint32_t size = chunk_size(opts, memmap + chunk);
-			uint32_t size_round_mask = (1 << (opts->ram_flags_shift + 3)) - 1;
-			if (size & size_round_mask) {
-				size &= ~size_round_mask;
-				size += size_round_mask + 1;
-			}
-			ram_flags_off += size >> (opts->ram_flags_shift + 3);
+			ram_flags_off += code_chunk_size(opts, memmap + chunk) >> (opts->ram_flags_shift + 3);
 		}
 		if (need_wide_jcc) {
 			need_wide_jcc = 0;

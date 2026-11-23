@@ -127,6 +127,10 @@ void z80_assert_reset(z80_context * context, uint32_t cycle)
 {
 	z80_run(context, cycle);
 	context->reset = 1;
+	//A Z80 in reset drives its control outputs inactive, /BUSACK among them, so a bus granted before the reset
+	//is lost: the 68K's accesses to the Z80's RAM and the YM2612 go nowhere until the reset is released
+	//(the Z80 then grants a pending request again, z80_clear_reset)
+	context->busack = 0;
 }
 
 void z80_clear_reset(z80_context * context, uint32_t cycle)

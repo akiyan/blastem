@@ -13,10 +13,13 @@
 #endif
 
 #include "system.h"
+#include "ctrl_v2.h"
+#include "ctrl_fifo.h"
 #include "68kinst.h"
 #include "mem.h"
 #include "vdp.h"
 #include "render.h"
+#include "sound_trace.h"
 #include "genesis.h"
 #include "gdb_remote.h"
 #include "gst.h"
@@ -39,6 +42,7 @@
 #include "render_audio.h"
 #endif
 #ifndef _WIN32
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -85,6 +89,13 @@ void update_title(char *rom_name)
 
 static char *get_save_dir(system_media *media)
 {
+	const char *override = getenv("BLASTEM_SAVE_DIR");
+	if (override && *override) {
+		if (!is_absolute_path((char *)override) || !ensure_dir_exists(override)) {
+			fatal_error("BLASTEM_SAVE_DIR must be an accessible absolute directory\n");
+		}
+		return strdup(override);
+	}
 	char *savedir_template = tern_find_path(config, "ui\0save_path\0", TVAL_PTR).ptrval;
 	if (!savedir_template) {
 		savedir_template = "$USERDATA/blastem/$ROMNAME";
@@ -397,6 +408,39 @@ char *parse_addr_port(char *arg)
 	return NULL;
 }
 
+static int same_log_destination(const char *left, const char *right)
+{
+	if (!strcmp(left, right)) {
+		return 1;
+	}
+#ifdef _WIN32
+	char *left_full = _fullpath(NULL, left, 0);
+	char *right_full = _fullpath(NULL, right, 0);
+	int same = left_full && right_full && !strcasecmp(left_full, right_full);
+	free(left_full);
+	free(right_full);
+	return same;
+#else
+	struct stat left_stat, right_stat;
+	if (!stat(left, &left_stat) && !stat(right, &right_stat)) {
+		return left_stat.st_dev == right_stat.st_dev && left_stat.st_ino == right_stat.st_ino;
+	}
+	const char *left_slash = strrchr(left, '/');
+	const char *right_slash = strrchr(right, '/');
+	if (strcmp(left_slash ? left_slash + 1 : left, right_slash ? right_slash + 1 : right)) {
+		return 0;
+	}
+	char *left_dir = path_dirname(left);
+	char *right_dir = path_dirname(right);
+	int same = !stat(left_dir ? (*left_dir ? left_dir : "/") : ".", &left_stat)
+		&& !stat(right_dir ? (*right_dir ? right_dir : "/") : ".", &right_stat)
+		&& left_stat.st_dev == right_stat.st_dev && left_stat.st_ino == right_stat.st_ino;
+	free(left_dir);
+	free(right_dir);
+	return same;
+#endif
+}
+
 int main(int argc, char ** argv)
 {
 	set_exe_str(argv[0]);
@@ -427,8 +471,61 @@ int main(int argc, char ** argv)
 	uint8_t start_in_debugger = 0;
 	uint8_t fullscreen = FULLSCREEN_DEFAULT, use_gl = 1;
 	uint8_t debug_target = 0;
-	char *port;
+	char *event_log_path = NULL;
+	const char *dma_trace_path = NULL;
+	uint8_t record_input_requested = 0;
 	for (int i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "--vdp-dma-trace")) {
+			if (++i >= argc) fatal_error("--vdp-dma-trace requires a path\n");
+			if (dma_trace_path) fatal_error("--vdp-dma-trace can be used only once\n");
+			dma_trace_path = argv[i];
+			continue;
+		}
+#if !defined(USE_FBDEV) && !defined(IS_LIB)
+		if (!strcmp(argv[i], "--record-input")) {
+			if (++i >= argc) fatal_error("--record-input requires a path\n");
+			record_input_requested = 1;
+			render_offline_inputs(argv[i]);
+			continue;
+		}
+		if (!strcmp(argv[i], "--record-follow")) {
+			if (++i >= argc) fatal_error("--record-follow requires a path or -\n");
+			record_input_requested = 1;
+			render_offline_follow(argv[i]);
+			continue;
+		}
+		if (!strcmp(argv[i], "--record-mute")) {
+			if (++i >= argc || !sound_parse_channels(argv[i], &sound_mute_mask)) fatal_error("--record-mute requires channels: fm1-fm6, dac, psg1-psg3, noise, or the groups fm and psg\n");
+			record_input_requested = 1;
+			continue;
+		}
+		if (!strcmp(argv[i], "--record-no-video")) {
+			render_offline_no_video();
+			record_input_requested = 1;
+			continue;
+		}
+		if (!strcmp(argv[i], "--record-sound-log")) {
+			render_offline_sound_log();
+			record_input_requested = 1;
+			continue;
+		}
+		if (!strcmp(argv[i], "--record-memory")) {
+			if (++i >= argc || !record_memory_parse(argv[i])) fatal_error("--record-memory requires SPACE:ADDR:LEN[,...] (ram FF0000-FFFFFF, cram, vsram, vdp_reg, vram, z80_ram 0-1FFF)\n");
+			render_offline_memory();
+			record_input_requested = 1;
+			continue;
+		}
+		if (!strcmp(argv[i], "--record")) {
+			if (i + 2 >= argc) fatal_error("--record requires PREFIX FRAMES\n");
+			char *end;
+			unsigned long frames = strtoul(argv[i+2], &end, 10);
+			if (*end || !frames || frames > 10000000) fatal_error("Invalid recording frame count\n");
+			render_offline_configure(argv[i+1], frames);
+			register_log_handler(NULL);
+			i += 2;
+			continue;
+		}
+#endif
 		if (argv[i][0] == '-') {
 			switch(argv[i][1]) {
 			case 'b':
@@ -457,12 +554,7 @@ int main(int argc, char ** argv)
 				if (i >= argc) {
 					fatal_error("-e must be followed by a file name\n");
 				}
-				port = parse_addr_port(argv[i]);
-				if (port) {
-					event_log_tcp(argv[i], port);
-				} else {
-					event_log_file(argv[i]);
-				}
+				event_log_path = argv[i];
 				break;
 			case 'f':
 				fullscreen = !fullscreen;
@@ -551,6 +643,17 @@ int main(int argc, char ** argv)
 				info_message(
 					"Usage: blastem [OPTIONS] ROMFILE [WIDTH] [HEIGHT]\n"
 					"Options:\n"
+#if !defined(USE_FBDEV) && !defined(IS_LIB)
+					"  --record PREFIX FRAMES  Headless APNG + WAV capture at nominal speed\n"
+					"  --record-input FILE     Sorted frame-indexed controller events\n"
+					"  --record-follow FILE    The same events from a pipe (- is stdin) as they are written\n"
+					"  --record-mute LIST      Mute channels (fm1-fm6,dac,psg1-psg3,noise,fm,psg)\n"
+					"  --record-no-video       Write audio and metadata only\n"
+					"  --record-sound-log      Write YM2612/PSG register writes to PREFIX.sound.jsonl\n"
+					"  --record-memory SPACE:ADDR:LEN[,...]\n"
+					"                          Write those bytes (ram, cram, vsram, vdp_reg, vram, z80_ram) to\n"
+					"                          PREFIX.memory.bin after each frame\n"
+#endif
 					"	-h          Print this help text\n"
 					"	-r (J|U|E)  Force region to Japan, US or Europe respectively\n"
 					"	-m MACHINE  Force emulated machine type to MACHINE. Valid values are:\n"
@@ -574,6 +677,7 @@ int main(int argc, char ** argv)
 					"	-l          Log 68K code addresses (useful for assemblers)\n"
 					"	-y          Log individual YM-2612 channels to WAVE files\n"
 					"   -e FILE     Write hardware event log to FILE\n"
+					"   --vdp-dma-trace FILE   Trace VDP DMA and data port writes to a TSV\n"
 				);
 				return 0;
 			default:
@@ -595,6 +699,22 @@ int main(int argc, char ** argv)
 		} else if (height < 0) {
 			height = atoi(argv[i]);
 		}
+	}
+	char *event_log_port = event_log_path ? parse_addr_port(event_log_path) : NULL;
+	if (dma_trace_path && event_log_path && !event_log_port && same_log_destination(dma_trace_path, event_log_path)) {
+		fatal_error("-e and --vdp-dma-trace require different file paths\n");
+	}
+	if (dma_trace_path) {
+		vdp_dma_trace_open(dma_trace_path);
+	}
+	if (event_log_port) {
+		event_log_tcp(event_log_path, event_log_port);
+	} else if (event_log_path) {
+		// Creating the DMA file may have resolved a previously dangling link.
+		if (dma_trace_path && same_log_destination(dma_trace_path, event_log_path)) {
+			fatal_error("-e and --vdp-dma-trace require different file paths\n");
+		}
+		event_log_file(event_log_path);
 	}
 
 	int def_width = 0, def_height = 0;
@@ -623,6 +743,12 @@ int main(int argc, char ** argv)
 	config = tern_insert_path(config, "ui\0initial_path\0", (tern_val){.ptrval = strdup("/roms")}, TVAL_PTR);
 	setup_main_loop();
 #endif
+#if !defined(USE_FBDEV) && !defined(IS_LIB)
+	if (record_input_requested && !render_offline_active()) fatal_error("--record-input, --record-follow, --record-mute, --record-no-video, --record-sound-log and --record-memory require --record\n");
+	if (render_offline_active() && (headless || reader_addr || !loaded)) {
+		fatal_error("--record requires a ROM and cannot be combined with -b or an event reader\n");
+	}
+#endif
 	if (!headless) {
 		if (reader_addr) {
 			render_set_external_sync(1);
@@ -634,7 +760,7 @@ int main(int argc, char ** argv)
 	menu = !loaded;
 
 #ifndef DISABLE_NUKLEAR
-	use_nuklear = !headless && is_nuklear_available();
+	use_nuklear = !headless && !render_offline_active() && is_nuklear_available();
 #endif
 	if (!loaded && !use_nuklear) {
 		//load menu
@@ -681,6 +807,11 @@ int main(int argc, char ** argv)
 			fatal_error("Failed to detect system type for %s\n", romfname);
 		}
 
+#if !defined(USE_FBDEV) && !defined(IS_LIB)
+		if (render_offline_active() && stype != SYSTEM_GENESIS && stype != SYSTEM_SEGACD) {
+			fatal_error("Offline recording supports Mega Drive cartridges and Sega CD discs\n");
+		}
+#endif
 		current_system = alloc_config_system(stype, &cart, menu ? 0 : opts, force_region);
 		if (!current_system) {
 			fatal_error("Failed to configure emulated machine for %s\n", romfname);
@@ -730,6 +861,7 @@ int main(int argc, char ** argv)
 		}
 		uint8_t was_paused = current_system->paused;
 		while (current_system->paused) {
+			ctrl_v2_safe_stop(1);
 			uint32_t start = render_elapsed_ms();
 			process_events();
 			render_update_display();
@@ -741,9 +873,11 @@ int main(int argc, char ** argv)
 			}
 			uint32_t duration = render_elapsed_ms() - start;
 			if (duration < 1000/60) {
-				render_sleep_ms(1000/60 - duration);
+				//wake up early when a control client sends a request
+				ctrl_fifo_wait(1000/60 - duration);
 			}
 		}
+		ctrl_v2_safe_stop(0);
 		if (current_system->next_rom) {
 			char *next_rom = current_system->next_rom;
 			current_system->next_rom = NULL;
