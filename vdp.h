@@ -163,12 +163,15 @@ typedef struct {
 
 #define FIFO_SIZE 4
 
+#include "vdp_dma_trace.h"
+
 typedef struct {
 	uint32_t cycle;
 	uint32_t address;
 	uint16_t value;
 	uint8_t  cd;
 	uint8_t  partial;
+	vdp_dma_entry dma_trace;
 } fifo_entry;
 
 enum {
@@ -218,6 +221,10 @@ struct vdp_context {
 	uint8_t        regs[VDP_REGS];
 	//cycle count in MCLKs
 	uint32_t       cycles;
+	uint64_t       dma_trace_offset;
+	uint32_t       dma_trace_id;
+	uint32_t       dma_trace_units;
+	uint32_t       dma_trace_latch_address;
 	uint32_t       pending_vint_start;
 	uint32_t       pending_hint_start;
 	uint32_t       top_offset;
@@ -293,9 +300,9 @@ uint32_t vdp_run_to_vblank(vdp_context * context);
 void vdp_run_dma_done(vdp_context * context, uint32_t target_cycles);
 uint8_t vdp_load_gst(vdp_context * context, FILE * state_file);
 uint8_t vdp_save_gst(vdp_context * context, FILE * outfile);
-int vdp_control_port_write(vdp_context * context, uint16_t value, uint32_t cpu_cycle);
+int vdp_control_port_write(vdp_context * context, uint16_t value, uint32_t cpu_cycle, uint8_t origin, uint32_t pc);
 void vdp_control_port_write_pbc(vdp_context * context, uint8_t value);
-void vdp_data_port_write(vdp_context * context, uint16_t value);
+void vdp_data_port_write(vdp_context * context, uint16_t value, uint8_t origin, uint32_t pc);
 void vdp_data_port_write_pbc(vdp_context * context, uint8_t value);
 void vdp_test_port_select(vdp_context * context, uint16_t value);
 void vdp_test_port_write(vdp_context * context, uint16_t value);
@@ -327,6 +334,7 @@ void vdp_toggle_debug_view(vdp_context *context, uint8_t debug_type);
 void vdp_inc_debug_mode(vdp_context *context);
 //to be implemented by the host system
 uint16_t read_dma_value(uint32_t address);
+uint16_t read_dma_value_with_source(uint32_t address, uint32_t *effective_source);
 void vdp_dma_started(void);
 void vdp_replay_event(vdp_context *context, uint8_t event, event_reader *reader);
 uint16_t vdp_status(vdp_context *context);

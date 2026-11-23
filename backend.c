@@ -56,26 +56,13 @@ memmap_chunk const *find_map_chunk(uint32_t address, cpu_options *opts, uint16_t
 	if (size_sum) {
 		*size_sum = 0;
 	}
-	uint32_t size_round_mask;
-	if (flags == MMAP_CODE) {
-		size_round_mask = (1 << (opts->ram_flags_shift + 3)) - 1;
-	} else {
-		size_round_mask = 0;
-	}
 	address &= opts->address_mask;
 	for (memmap_chunk const *cur = opts->memmap, *end = opts->memmap + opts->memmap_chunks; cur != end; cur++)
 	{
 		if (address >= cur->start && address < cur->end) {
 			return cur;
 		} else if (size_sum && (cur->flags & flags) == flags) {
-			uint32_t size = chunk_size(opts, cur);
-			if (size_round_mask) {
-				if (size & size_round_mask) {
-					size &= ~size_round_mask;
-					size += size_round_mask + 1;
-				}
-			}
-			*size_sum += size;
+			*size_sum += flags == MMAP_CODE ? code_chunk_size(opts, cur) : chunk_size(opts, cur);
 		}
 	}
 	return NULL;
@@ -516,19 +503,20 @@ uint32_t chunk_size(cpu_options *opts, memmap_chunk const *chunk)
 	}
 }
 
+uint32_t code_chunk_size(cpu_options *opts, memmap_chunk const *chunk)
+{
+	// Each code chunk begins at a new byte in the RAM code flag bitmap.
+	uint32_t round_mask = (UINT32_C(1) << (opts->ram_flags_shift + 3)) - 1;
+	return (chunk_size(opts, chunk) + round_mask) & ~round_mask;
+}
+
 uint32_t ram_size(cpu_options *opts)
 {
 	uint32_t size = 0;
-	uint32_t minsize = 1 << (opts->ram_flags_shift + 3);
 	for (int i = 0; i < opts->memmap_chunks; i++)
 	{
 		if (opts->memmap[i].flags & MMAP_CODE) {
-			uint32_t cursize = chunk_size(opts, opts->memmap + i);
-			if (cursize < minsize) {
-				size += minsize;
-			} else {
-				size += cursize;
-			}
+			size += code_chunk_size(opts, opts->memmap + i);
 		}
 	}
 	return size;

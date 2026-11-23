@@ -625,11 +625,22 @@ void swap_ssp_usp(m68k_options * opts)
 	native_to_areg(opts, opts->gen.scratch2, 8);
 }
 
+void (*m68k_rte_observer)(m68k_context *context);
+
+m68k_context *m68k_on_rte(m68k_context *context)
+{
+	if (m68k_rte_observer) {
+		m68k_rte_observer(context);
+	}
+	return context;
+}
+
 static void translate_m68k_rte(m68k_options *opts, m68kinst *inst)
 {
 	m68k_trap_if_not_supervisor(opts, inst);
 
 	code_info *code = &opts->gen.code;
+	m68k_emit_rte_hook(opts);
 	//Read saved SR
 	areg_to_native(opts, 7, opts->gen.scratch1);
 	call(code, opts->read_16);
@@ -721,7 +732,7 @@ static void map_native_address(m68k_context * context, uint32_t address, code_pt
 			opts->gen.ram_inst_sizes[slot][(final_off/2) & 511] = native_size;
 
 			//TODO: Deal with case in which end of instruction is in a different memory chunk
-			masked = (address + size - 1) & mem_chunk->mask;
+			masked = (masked + size - 1) & mem_chunk->mask;
 			final_off = masked + meta_off;
 			ram_flags_off = final_off >> (opts->gen.ram_flags_shift + 3);
 			context->ram_code_flags[ram_flags_off] |= 1 << ((final_off >> opts->gen.ram_flags_shift) & 7);
